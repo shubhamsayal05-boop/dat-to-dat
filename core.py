@@ -6,6 +6,7 @@ Handles:
   - Recursive discovery of .dat (MDF) files
   - Per-channel data-status scan (MDA-style: has data / empty / partial)
   - Duplicate resolution + user-selected signal removal
+  - Global analytics, filtering, and CSV export
   - Saving with asammdf's forced-extension workaround (output keeps the
     original .dat filename)
   - Re-zipping the cleaned tree with identical relative paths
@@ -15,10 +16,13 @@ Requires: asammdf, numpy
 
 from __future__ import annotations
 
+import csv
+import io
 import shutil
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Iterable
 
 import numpy as np
 from asammdf import MDF
@@ -32,6 +36,15 @@ STATUS_HAS_DATA = "HAS DATA"
 STATUS_EMPTY = "EMPTY"
 STATUS_PARTIAL = "PARTIAL"
 STATUS_NON_NUMERIC = "NON-NUMERIC"
+
+ALL_STATUSES = (STATUS_HAS_DATA, STATUS_PARTIAL, STATUS_EMPTY, STATUS_NON_NUMERIC)
+
+STATUS_PRIORITY = {
+    STATUS_HAS_DATA: 0,
+    STATUS_PARTIAL: 1,
+    STATUS_NON_NUMERIC: 2,
+    STATUS_EMPTY: 3,
+}
 
 
 @dataclass
@@ -47,6 +60,39 @@ class ChannelInfo:
     preview_v: list = field(default_factory=list)
     vmin: float | None = None
     vmax: float | None = None
+    duration_s: float | None = None
+
+
+@dataclass
+class FileSummary:
+    rel_path: str
+    n_channels: int
+    n_has_data: int
+    n_empty: int
+    n_partial: int
+    n_non_numeric: int
+    n_duplicates: int
+    n_marked: int = 0
+
+
+@dataclass
+class GlobalSummary:
+    n_files: int
+    n_channels: int
+    n_has_data: int
+    n_empty: int
+    n_partial: int
+    n_non_numeric: int
+    n_unique_signals: int
+    n_duplicate_names: int
+    n_ambiguous_duplicates: int
+    n_always_empty_signals: int
+    file_summaries: list[FileSummary] = field(default_factory=list)
+
+
+def base_name(name: str) -> str:
+    """Strip INCA device suffix: 'ABS_VehicleSpeed\\CAN-Monitoring:1' -> 'ABS_VehicleSpeed'."""
+    return name.split("\\")[0].strip()
 
 
 def _classify(samples, nan_ratio_threshold: float = 0.99):
@@ -91,6 +137,7 @@ def scan_file(path: str | Path, preview_points: int = 400,
                 preview_t: list = []
                 preview_v: list = []
                 vmin = vmax = None
+                duration_s = None
                 if status in (STATUS_HAS_DATA, STATUS_PARTIAL) and len(sig.samples) > 0:
                     try:
                         arr = np.asarray(sig.samples, dtype=float)
@@ -102,6 +149,8 @@ def scan_file(path: str | Path, preview_points: int = 400,
                         if len(finite):
                             vmin = float(finite.min())
                             vmax = float(finite.max())
+                        if len(ts) >= 2:
+                            duration_s = float(ts[-1] - ts[0])
                     except (ValueError, TypeError):
                         pass
 
@@ -112,10 +161,200 @@ def scan_file(path: str | Path, preview_points: int = 400,
                     unit=str(getattr(sig, "unit", "") or ""),
                     preview_t=preview_t, preview_v=preview_v,
                     vmin=vmin, vmax=vmax,
+                    duration_s=duration_s,
                 ))
     finally:
         mdf.close()
     return infos
+
+
+def scan_all(
+    dat_files: Iterable[tuple[Path, Path]],
+    nan_ratio_threshold: float = 0.99,
+    preview_points: int = 400,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> tuple[dict[str, list[ChannelInfo]], list[str]]:
+    """Scan multiple files; return scans dict and error messages."""
+    scans: dict[str, list[ChannelInfo]] = {}
+    errors: list[str] = []
+    files = list(dat_files)
+    total = len(files)
+    for i, (dat, rel) in enumerate(files):
+        if on_progress:
+            on_progress(str(rel), i + 1, total)
+        try:
+            scans[str(rel)] = scan_file(
+                dat,
+                preview_points=preview_points,
+                nan_ratio_threshold=nan_ratio_threshold,
+            )
+        except Exception as e:
+            errors.append(f"{rel}: {e}")
+    return scans, errors
+
+
+# ----------------------------------------------------------------------
+# Filtering & search
+# ----------------------------------------------------------------------
+
+def filter_channels(
+    infos: list[ChannelInfo],
+    search: str = "",
+    statuses: set[str] | None = None,
+    duplicates_only: bool = False,
+    marked: set[tuple[str, int]] | None = None,
+    marked_only: bool = False,
+) -> list[ChannelInfo]:
+    """Return channels matching search/status/duplicate filters."""
+    dups = find_duplicates(infos) if duplicates_only else {}
+    search_l = search.strip().lower()
+    out: list[ChannelInfo] = []
+    for info in infos:
+        key = (info.name, info.group)
+        if statuses and info.status not in statuses:
+            continue
+        if duplicates_only and info.name not in dups:
+            continue
+        if marked_only and (not marked or key not in marked):
+            continue
+        if search_l:
+            hay = f"{info.name} {info.unit} {info.status}".lower()
+            if search_l not in hay and search_l not in base_name(info.name).lower():
+                continue
+        out.append(info)
+    return out
+
+
+def sort_channels(infos: list[ChannelInfo], by: str = "name") -> list[ChannelInfo]:
+    if by == "status":
+        return sorted(infos, key=lambda c: (STATUS_PRIORITY.get(c.status, 99), c.name, c.group))
+    if by == "samples":
+        return sorted(infos, key=lambda c: (-c.n_samples, c.name, c.group))
+    if by == "nan":
+        return sorted(infos, key=lambda c: (-c.nan_fraction, c.name, c.group))
+    return sorted(infos, key=lambda c: (c.name.lower(), c.group))
+
+
+# ----------------------------------------------------------------------
+# Analytics
+# ----------------------------------------------------------------------
+
+def summarize_file(rel_path: str, infos: list[ChannelInfo],
+                   removals: set[tuple[str, int]] | None = None) -> FileSummary:
+    dups = find_duplicates(infos)
+    removals = removals or set()
+    return FileSummary(
+        rel_path=rel_path,
+        n_channels=len(infos),
+        n_has_data=sum(1 for i in infos if i.status == STATUS_HAS_DATA),
+        n_empty=sum(1 for i in infos if i.status == STATUS_EMPTY),
+        n_partial=sum(1 for i in infos if i.status == STATUS_PARTIAL),
+        n_non_numeric=sum(1 for i in infos if i.status == STATUS_NON_NUMERIC),
+        n_duplicates=sum(len(v) for v in dups.values()),
+        n_marked=len(removals),
+    )
+
+
+def build_global_summary(
+    scans: dict[str, list[ChannelInfo]],
+    removals: dict[str, set[tuple[str, int]]] | None = None,
+) -> GlobalSummary:
+    """Aggregate stats across all scanned files."""
+    removals = removals or {}
+    name_stats: dict[str, dict[str, int]] = {}
+    file_summaries: list[FileSummary] = []
+
+    n_channels = n_has_data = n_empty = n_partial = n_non_numeric = 0
+    for rel, infos in scans.items():
+        fs = summarize_file(rel, infos, removals.get(rel, set()))
+        file_summaries.append(fs)
+        n_channels += fs.n_channels
+        n_has_data += fs.n_has_data
+        n_empty += fs.n_empty
+        n_partial += fs.n_partial
+        n_non_numeric += fs.n_non_numeric
+
+        seen: set[str] = set()
+        for info in infos:
+            if info.name in seen:
+                continue
+            seen.add(info.name)
+            entry = name_stats.setdefault(info.name, {"files": 0, "data": 0, "empty": 0})
+            entry["files"] += 1
+            if info.status == STATUS_EMPTY:
+                entry["empty"] += 1
+            else:
+                entry["data"] += 1
+
+    n_duplicate_names = sum(1 for rel, infos in scans.items() if find_duplicates(infos))
+    n_ambiguous = 0
+    for infos in scans.values():
+        for _name, lst in find_duplicates(infos).items():
+            populated = [c for c in lst if c.status != STATUS_EMPTY]
+            if len(populated) > 1:
+                n_ambiguous += 1
+
+    n_always_empty = sum(
+        1 for stats in name_stats.values()
+        if stats["files"] > 0 and stats["data"] == 0
+    )
+
+    return GlobalSummary(
+        n_files=len(scans),
+        n_channels=n_channels,
+        n_has_data=n_has_data,
+        n_empty=n_empty,
+        n_partial=n_partial,
+        n_non_numeric=n_non_numeric,
+        n_unique_signals=len(name_stats),
+        n_duplicate_names=n_duplicate_names,
+        n_ambiguous_duplicates=n_ambiguous,
+        n_always_empty_signals=n_always_empty,
+        file_summaries=sorted(file_summaries, key=lambda f: f.rel_path),
+    )
+
+
+def build_name_summary(scans: dict[str, list[ChannelInfo]]) -> dict[str, dict[str, int]]:
+    """Union of signal names across files with per-status counts."""
+    name_summary: dict[str, dict[str, int]] = {}
+    for infos in scans.values():
+        seen_in_file: set[str] = set()
+        for info in infos:
+            entry = name_summary.setdefault(info.name, {"files": 0, "empty": 0, "data": 0})
+            if info.name not in seen_in_file:
+                entry["files"] += 1
+                seen_in_file.add(info.name)
+            if info.status == STATUS_EMPTY:
+                entry["empty"] += 1
+            else:
+                entry["data"] += 1
+    return name_summary
+
+
+def export_scan_csv(scans: dict[str, list[ChannelInfo]],
+                    removals: dict[str, set[tuple[str, int]]] | None = None) -> str:
+    """Return CSV text of all channels across all files."""
+    removals = removals or {}
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "file", "signal", "group", "status", "samples", "nan_pct",
+        "min", "max", "unit", "duration_s", "duplicate", "marked_for_removal",
+    ])
+    for rel in sorted(scans):
+        infos = scans[rel]
+        dups = find_duplicates(infos)
+        rem = removals.get(rel, set())
+        for info in infos:
+            writer.writerow([
+                rel, info.name, info.group, info.status, info.n_samples,
+                round(info.nan_fraction * 100, 2),
+                info.vmin, info.vmax, info.unit,
+                round(info.duration_s, 3) if info.duration_s is not None else "",
+                "yes" if info.name in dups else "",
+                "yes" if (info.name, info.group) in rem else "",
+            ])
+    return buf.getvalue()
 
 
 # ----------------------------------------------------------------------
@@ -166,6 +405,76 @@ def remove_channels(src_path: str | Path, dst_path: str | Path,
     return dst_path
 
 
+def mark_signals(
+    scans: dict[str, list[ChannelInfo]],
+    removals: dict[str, set[tuple[str, int]]],
+    target_names: set[str],
+    *,
+    match_base: bool = True,
+    only_empty: bool = True,
+) -> tuple[int, list[tuple[str, int, int, bool]]]:
+    """
+    Mark matching signals for removal across all files.
+    Returns (total_marked, per_file_report) where report entries are
+    (rel_path, marked, skipped_has_data, found_any).
+    """
+    n_marked = 0
+    per_file: list[tuple[str, int, int, bool]] = []
+    for rel, infos in scans.items():
+        marked = skipped = 0
+        found_any = False
+        for info in infos:
+            key_name = base_name(info.name) if match_base else info.name
+            if key_name not in target_names:
+                continue
+            found_any = True
+            if only_empty and info.status != STATUS_EMPTY:
+                skipped += 1
+                continue
+            key = (info.name, info.group)
+            if key not in removals.setdefault(rel, set()):
+                removals[rel].add(key)
+                marked += 1
+        per_file.append((rel, marked, skipped, found_any))
+        n_marked += marked
+    return n_marked, per_file
+
+
+def mark_all_empty_signals(
+    scans: dict[str, list[ChannelInfo]],
+    removals: dict[str, set[tuple[str, int]]],
+    name_summary: dict[str, dict[str, int]] | None = None,
+) -> int:
+    """Mark every EMPTY occurrence of signals that have zero data across all files."""
+    name_summary = name_summary or build_name_summary(scans)
+    always_empty = {n for n, s in name_summary.items() if s["data"] == 0}
+    n_marked = 0
+    for rel, infos in scans.items():
+        for info in infos:
+            if info.name in always_empty and info.status == STATUS_EMPTY:
+                key = (info.name, info.group)
+                if key not in removals.setdefault(rel, set()):
+                    removals[rel].add(key)
+                    n_marked += 1
+    return n_marked
+
+
+def mark_empty_duplicates(
+    scans: dict[str, list[ChannelInfo]],
+    removals: dict[str, set[tuple[str, int]]],
+) -> tuple[int, list[str]]:
+    """Run auto_resolve on every file and merge removals."""
+    lines: list[str] = []
+    total = 0
+    for rel, infos in scans.items():
+        remove, report = auto_resolve(infos)
+        removals.setdefault(rel, set()).update(remove)
+        total += len(remove)
+        for line in report:
+            lines.append(f"{rel} — {line}")
+    return total, lines
+
+
 # ----------------------------------------------------------------------
 # Zip / folder handling
 # ----------------------------------------------------------------------
@@ -175,7 +484,6 @@ def extract_zip(zip_bytes_path: str | Path, extract_dir: str | Path) -> list[Pat
     extract_dir = Path(extract_dir)
     extract_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(str(zip_bytes_path)) as zf:
-        # basic zip-slip guard
         for member in zf.namelist():
             target = (extract_dir / member).resolve()
             if not str(target).startswith(str(extract_dir.resolve())):

@@ -1,21 +1,19 @@
 """
-DAT Signal Cleaner — Streamlit app
-==================================
-Upload a zipped folder tree (e.g. DriveAways.zip) or individual .dat files,
-inspect every channel MDA-style (status + preview trace), select signals to
-remove, and download the cleaned files with the SAME folder structure and
-SAME filenames.
+DAT Signal Cleaner — Advanced Streamlit app
+============================================
+Upload a zipped folder tree or individual .dat files, inspect every channel
+MDA-style, resolve duplicates, bulk-remove signals, and download cleaned
+files with the same folder structure and filenames.
 
 Run:
-    pip install streamlit asammdf plotly --break-system-packages
+    pip install -r requirements.txt
     streamlit run app.py
-
-Compatible with Python 3.9+.
 """
+
+from __future__ import annotations
 
 import shutil
 import tempfile
-import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -24,34 +22,136 @@ import streamlit as st
 
 import core
 
-st.set_page_config(page_title="DAT Signal Cleaner", layout="wide")
+# ---------------------------------------------------------------------------
+# Page config & styling
+# ---------------------------------------------------------------------------
 
-# ----------------------------------------------------------------------
+st.set_page_config(
+    page_title="DAT Signal Cleaner Pro",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown("""
+<style>
+    /* App shell */
+    .block-container { padding-top: 1.5rem; padding-bottom: 2rem; max-width: 1400px; }
+    header[data-testid="stHeader"] { background: transparent; }
+
+    /* Hero */
+    .hero {
+        background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 50%, #0d9488 100%);
+        border-radius: 16px;
+        padding: 1.75rem 2rem;
+        margin-bottom: 1.5rem;
+        color: #f8fafc;
+        box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
+    }
+    .hero h1 { color: #fff !important; font-size: 1.85rem !important; margin: 0 0 0.35rem 0 !important; font-weight: 700 !important; }
+    .hero p { color: #cbd5e1 !important; margin: 0 !important; font-size: 0.95rem !important; line-height: 1.5 !important; }
+
+    /* KPI cards */
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.75rem; margin-bottom: 1.25rem; }
+    .kpi-card {
+        background: #fff;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        padding: 0.9rem 1rem;
+        box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    .kpi-card:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
+    .kpi-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; font-weight: 600; }
+    .kpi-value { font-size: 1.65rem; font-weight: 700; color: #0f172a; line-height: 1.2; margin-top: 0.15rem; }
+    .kpi-sub { font-size: 0.75rem; color: #94a3b8; margin-top: 0.1rem; }
+    .kpi-green .kpi-value { color: #059669; }
+    .kpi-amber .kpi-value { color: #d97706; }
+    .kpi-red .kpi-value { color: #dc2626; }
+    .kpi-blue .kpi-value { color: #2563eb; }
+    .kpi-teal .kpi-value { color: #0d9488; }
+
+    /* Status badges */
+    .badge {
+        display: inline-block;
+        padding: 0.15rem 0.55rem;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+    }
+    .badge-has { background: #d1fae5; color: #065f46; }
+    .badge-partial { background: #fef3c7; color: #92400e; }
+    .badge-empty { background: #fee2e2; color: #991b1b; }
+    .badge-non { background: #dbeafe; color: #1e40af; }
+
+    /* Section cards */
+    .section-card {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        padding: 1.1rem 1.25rem;
+        margin-bottom: 1rem;
+    }
+
+    /* Sidebar polish */
+    section[data-testid="stSidebar"] { background: #f1f5f9; }
+    section[data-testid="stSidebar"] .block-container { padding-top: 1rem; }
+
+    /* Tabs */
+    .stTabs [data-baseweb="tab-list"] { gap: 0.25rem; background: #f1f5f9; border-radius: 10px; padding: 0.25rem; }
+    .stTabs [data-baseweb="tab"] { border-radius: 8px; font-weight: 500; }
+    .stTabs [aria-selected="true"] { background: #fff !important; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+
+    /* File tree */
+    .file-tree-item { font-size: 0.82rem; color: #475569; padding: 0.15rem 0; font-family: ui-monospace, monospace; }
+
+    div[data-testid="stMetric"] {
+        background: #fff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 0.75rem 1rem;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+STATUS_META = {
+    core.STATUS_HAS_DATA: {"icon": "🟢", "badge": "badge-has", "color": "#059669"},
+    core.STATUS_PARTIAL: {"icon": "🟡", "badge": "badge-partial", "color": "#d97706"},
+    core.STATUS_EMPTY: {"icon": "🔴", "badge": "badge-empty", "color": "#dc2626"},
+    core.STATUS_NON_NUMERIC: {"icon": "🔵", "badge": "badge-non", "color": "#2563eb"},
+}
+
+# ---------------------------------------------------------------------------
 # Session state
-# ----------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+
 if "workdir" not in st.session_state:
     st.session_state.workdir = tempfile.mkdtemp(prefix="dat_cleaner_")
 if "scans" not in st.session_state:
-    st.session_state.scans = {}          # rel_path(str) -> list[ChannelInfo]
+    st.session_state.scans = {}
 if "dat_files" not in st.session_state:
-    st.session_state.dat_files = []      # list[(abs Path, rel Path)]
+    st.session_state.dat_files = []
 if "removals" not in st.session_state:
-    st.session_state.removals = {}       # rel_path(str) -> set[(name, group)]
+    st.session_state.removals = {}
 if "upload_token" not in st.session_state:
     st.session_state.upload_token = None
 if "result_zip" not in st.session_state:
     st.session_state.result_zip = None
+if "auto_report" not in st.session_state:
+    st.session_state.auto_report = []
+if "editor_nonce" not in st.session_state:
+    st.session_state.editor_nonce = 0
+if "nan_threshold" not in st.session_state:
+    st.session_state.nan_threshold = 0.99
+if "preview_points" not in st.session_state:
+    st.session_state.preview_points = 400
+if "removal_history" not in st.session_state:
+    st.session_state.removal_history = []
 
 WORK = Path(st.session_state.workdir)
 SRC = WORK / "in"
 DST = WORK / "out"
-
-STATUS_COLORS = {
-    core.STATUS_HAS_DATA: "🟢",
-    core.STATUS_PARTIAL: "🟡",
-    core.STATUS_EMPTY: "🔴",
-    core.STATUS_NON_NUMERIC: "🔵",
-}
 
 
 def reset_workspace():
@@ -61,22 +161,102 @@ def reset_workspace():
     st.session_state.dat_files = []
     st.session_state.removals = {}
     st.session_state.result_zip = None
+    st.session_state.auto_report = []
+    st.session_state.removal_history = []
 
 
-# ----------------------------------------------------------------------
-# 1) Upload
-# ----------------------------------------------------------------------
-st.title("DAT Signal Cleaner")
-st.caption(
-    "Upload a **zipped folder** (structure preserved) or multiple **.dat** files. "
-    "Inspect each signal's data status, remove unwanted/duplicate signals, and "
-    "download the cleaned files with identical names and folder layout."
-)
+def snapshot_removals() -> dict[str, set[tuple[str, int]]]:
+    return {k: set(v) for k, v in st.session_state.removals.items()}
+
+
+def restore_removals(snap: dict[str, set[tuple[str, int]]]):
+    st.session_state.removals = {k: set(v) for k, v in snap.items()}
+    st.session_state.editor_nonce += 1
+
+
+def push_history():
+    st.session_state.removal_history.append(snapshot_removals())
+    if len(st.session_state.removal_history) > 20:
+        st.session_state.removal_history.pop(0)
+
+
+def render_kpi(label: str, value, sub: str = "", css_class: str = ""):
+    cls = f"kpi-card {css_class}".strip()
+    sub_html = f'<div class="kpi-sub">{sub}</div>' if sub else ""
+    st.markdown(
+        f'<div class="{cls}"><div class="kpi-label">{label}</div>'
+        f'<div class="kpi-value">{value}</div>{sub_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def status_badge(status: str) -> str:
+    meta = STATUS_META.get(status, {"icon": "", "badge": ""})
+    return f'<span class="badge {meta["badge"]}">{meta["icon"]} {status}</span>'
+
+
+# ---------------------------------------------------------------------------
+# Hero
+# ---------------------------------------------------------------------------
+
+st.markdown("""
+<div class="hero">
+  <h1>📊 DAT Signal Cleaner Pro</h1>
+  <p>Upload MDF <code>.dat</code> recordings, inspect every channel MDA-style, resolve duplicates,
+  bulk-remove empty signals, and export cleaned files with identical folder structure.</p>
+</div>
+""", unsafe_allow_html=True)
+
+# ---------------------------------------------------------------------------
+# Sidebar — settings & file tree
+# ---------------------------------------------------------------------------
+
+with st.sidebar:
+    st.markdown("### ⚙️ Settings")
+    st.session_state.nan_threshold = st.slider(
+        "Empty threshold (NaN %)",
+        min_value=0.90, max_value=1.0, value=st.session_state.nan_threshold,
+        step=0.01,
+        help="Channels with NaN fraction ≥ this value are classified as EMPTY.",
+    )
+    st.session_state.preview_points = st.slider(
+        "Preview plot points",
+        min_value=100, max_value=2000, value=st.session_state.preview_points,
+        step=100,
+    )
+
+    st.divider()
+    st.markdown("### 📁 Loaded files")
+
+    n_files = len(st.session_state.dat_files)
+    if n_files == 0:
+        st.caption("No files loaded yet.")
+    else:
+        st.caption(f"{n_files} `.dat` file(s)")
+        for _abs, rel in st.session_state.dat_files[:50]:
+            marked = len(st.session_state.removals.get(str(rel), set()))
+            suffix = f" · {marked} marked" if marked else ""
+            st.markdown(f'<div class="file-tree-item">📄 {rel}{suffix}</div>', unsafe_allow_html=True)
+        if n_files > 50:
+            st.caption(f"… and {n_files - 50} more")
+
+    if st.session_state.removal_history:
+        st.divider()
+        if st.button("↩ Undo last bulk action", use_container_width=True):
+            snap = st.session_state.removal_history.pop()
+            restore_removals(snap)
+            st.toast("Undid last bulk removal action", icon="↩")
+            st.rerun()
+
+# ---------------------------------------------------------------------------
+# Upload
+# ---------------------------------------------------------------------------
 
 uploads = st.file_uploader(
-    "Upload .zip of your folder (recommended for DriveAways-style trees) or .dat files",
+    "Drop a `.zip` folder tree or multiple `.dat` files",
     type=["zip", "dat"],
     accept_multiple_files=True,
+    help="Zip preserves folder structure (e.g. DriveAways/). Individual .dat files are supported too.",
 )
 
 if uploads:
@@ -86,293 +266,451 @@ if uploads:
         reset_workspace()
         SRC.mkdir(parents=True, exist_ok=True)
 
-        with st.spinner("Extracting and scanning files..."):
-            for u in uploads:
-                if u.name.lower().endswith(".zip"):
-                    tmp_zip = WORK / u.name
-                    tmp_zip.write_bytes(u.getvalue())
-                    core.extract_zip(tmp_zip, SRC)
-                    tmp_zip.unlink()
-                else:
-                    (SRC / u.name).write_bytes(u.getvalue())
+        progress_bar = st.progress(0.0, text="Extracting uploads…")
+        for u in uploads:
+            if u.name.lower().endswith(".zip"):
+                tmp_zip = WORK / u.name
+                tmp_zip.write_bytes(u.getvalue())
+                core.extract_zip(tmp_zip, SRC)
+                tmp_zip.unlink()
+            else:
+                (SRC / u.name).write_bytes(u.getvalue())
+        progress_bar.progress(0.3, text="Discovering .dat files…")
 
-            dats = sorted(SRC.rglob("*.dat"))
-            errors = []
-            for dat in dats:
-                rel = dat.relative_to(SRC)
-                try:
-                    st.session_state.scans[str(rel)] = core.scan_file(dat)
-                    st.session_state.dat_files.append((dat, rel))
-                    st.session_state.removals[str(rel)] = set()
-                except Exception as e:
-                    errors.append(f"{rel}: {e}")
+        dats = sorted(SRC.rglob("*.dat"))
+        st.session_state.dat_files = [(d, d.relative_to(SRC)) for d in dats]
+
+        status_text = st.empty()
+
+        def on_scan(rel: str, current: int, total: int):
+            progress_bar.progress(0.3 + 0.7 * current / max(total, 1), text=f"Scanning {rel} ({current}/{total})…")
+            status_text.caption(f"Analyzing channels in `{rel}`")
+
+        scans, errors = core.scan_all(
+            st.session_state.dat_files,
+            nan_ratio_threshold=st.session_state.nan_threshold,
+            preview_points=st.session_state.preview_points,
+            on_progress=on_scan,
+        )
+        st.session_state.scans = scans
+        for rel in scans:
+            st.session_state.removals.setdefault(rel, set())
+
+        progress_bar.empty()
+        status_text.empty()
 
         if errors:
-            st.error("Some files could not be read as MDF .dat:\n" + "\n".join(errors))
+            st.error("Some files could not be read as MDF `.dat`:\n" + "\n".join(errors))
 
 n_files = len(st.session_state.dat_files)
 if n_files == 0:
-    st.info("No files loaded yet. Zip your folder (e.g. `DriveAways/`) and upload it here.")
+    st.info("👆 Upload a zipped folder (e.g. `DriveAways/`) or `.dat` files to get started.")
     st.stop()
 
-st.success(f"Loaded {n_files} .dat file(s).")
+# ---------------------------------------------------------------------------
+# Global summary KPIs
+# ---------------------------------------------------------------------------
 
-# ----------------------------------------------------------------------
-# 2) Auto-resolve duplicates (one click across ALL files)
-# ----------------------------------------------------------------------
-st.header("1 · Duplicate resolution")
-
-col_a, col_b = st.columns([1, 3])
-with col_a:
-    if st.button("Auto-resolve duplicates in ALL files", type="primary"):
-        lines_all = []
-        for _abs, rel in st.session_state.dat_files:
-            infos = st.session_state.scans[str(rel)]
-            remove, report = core.auto_resolve(infos)
-            st.session_state.removals[str(rel)] |= remove
-            for line in report:
-                lines_all.append(f"{rel} — {line}")
-        st.session_state.auto_report = lines_all
-with col_b:
-    st.caption(
-        "Rule: for each duplicated signal name with exactly **one populated** occurrence, "
-        "the empty occurrence(s) are marked for removal. Files where **both** occurrences "
-        "contain data are flagged as ambiguous — resolve those manually below. Nothing is "
-        "written until you press Convert."
-    )
-
-if st.session_state.get("auto_report"):
-    with st.expander("Auto-resolution report", expanded=True):
-        for line in st.session_state.auto_report:
-            if "AMBIGUOUS" in line:
-                st.warning(line)
-            elif "ALL-EMPTY" in line:
-                st.error(line)
-            else:
-                st.text(line)
-
-# ----------------------------------------------------------------------
-# 2b) Bulk signal removal across ALL files
-# ----------------------------------------------------------------------
-st.header("2 · Bulk removal (all files)")
-st.caption(
-    "Pick signal name(s) and mark them for removal across **every uploaded file** "
-    "in one go. Nothing is written until you press Convert."
-)
-
-# Build a union of signal names across all files, with a status summary
-def base_name(name: str) -> str:
-    """Strip INCA device suffix: 'ABS_VehicleSpeed\\CAN-Monitoring:1' -> 'ABS_VehicleSpeed'."""
-    return name.split("\\")[0].strip()
-
-name_summary = {}  # name -> {"files": int, "empty": int, "data": int}
-for _abs, rel in st.session_state.dat_files:
-    seen_in_file = set()
-    for info in st.session_state.scans[str(rel)]:
-        entry = name_summary.setdefault(info.name, {"files": 0, "empty": 0, "data": 0})
-        if info.name not in seen_in_file:
-            entry["files"] += 1
-            seen_in_file.add(info.name)
-        if info.status == core.STATUS_EMPTY:
-            entry["empty"] += 1
-        else:
-            entry["data"] += 1
-
-all_names = sorted(name_summary.keys())
-
-def _bulk_label(name):
-    s = name_summary[name]
-    return f"{name}   [{s['files']} files · {s['data']} with data · {s['empty']} empty]"
-
-bulk_names = st.multiselect(
-    "Signal name(s) to remove from all files",
-    options=all_names,
-    format_func=_bulk_label,
-)
-
-match_base = st.checkbox(
-    "Match by base name (ignore device suffix like '\\CAN-Monitoring:1') — "
-    "use this when the same signal appears with different suffixes across recordings",
-    value=True,
-)
-
-bulk_mode = st.radio(
-    "Which occurrences to remove?",
-    ["Only EMPTY occurrences (safe — keeps the populated copy of duplicates)",
-     "ALL occurrences (removes the signal entirely, even where it has data)"],
-    index=0,
-    horizontal=False,
-)
-only_empty = bulk_mode.startswith("Only")
-
-bcol1, bcol2 = st.columns(2)
-with bcol1:
-    if st.button("Mark selected signal(s) in ALL files", type="primary",
-                 disabled=not bulk_names):
-        targets = {base_name(n) for n in bulk_names} if match_base else set(bulk_names)
-        n_marked = 0
-        per_file = []  # (rel, marked, skipped_status, not_found)
-        for _abs, rel in st.session_state.dat_files:
-            marked = skipped = 0
-            found_any = False
-            for info in st.session_state.scans[str(rel)]:
-                key_name = base_name(info.name) if match_base else info.name
-                if key_name in targets:
-                    found_any = True
-                    if only_empty and info.status != core.STATUS_EMPTY:
-                        skipped += 1
-                        continue
-                    if (info.name, info.group) not in st.session_state.removals[str(rel)]:
-                        st.session_state.removals[str(rel)].add((info.name, info.group))
-                        marked += 1
-            per_file.append((str(rel), marked, skipped, found_any))
-            n_marked += marked
-
-        # force the per-file editor to re-render fresh so it reflects new marks
-        st.session_state.editor_nonce = st.session_state.get("editor_nonce", 0) + 1
-
-        n_not_found = sum(1 for _, _, _, found in per_file if not found)
-        n_skipped_total = sum(s for _, _, s, _ in per_file)
-        st.success(f"Marked {n_marked} occurrence(s) across {n_files} file(s).")
-        if n_not_found or n_skipped_total:
-            if n_not_found:
-                st.warning(f"⚠️ Signal not found (name mismatch) in {n_not_found} file(s).")
-            if n_skipped_total:
-                st.warning(f"⚠️ Skipped {n_skipped_total} occurrence(s) because they contain "
-                           f"data and mode is 'Only EMPTY'. Switch mode to 'ALL occurrences' "
-                           f"if you want them removed anyway.")
-        with st.expander("Per-file marking report", expanded=(n_not_found + n_skipped_total > 0)):
-            for rel_str, marked, skipped, found in per_file:
-                if not found:
-                    st.error(f"{rel_str} — signal name NOT FOUND in this file")
-                elif skipped and not marked:
-                    st.warning(f"{rel_str} — 0 marked, {skipped} skipped (has data)")
-                else:
-                    st.text(f"{rel_str} — {marked} marked" + (f", {skipped} skipped (has data)" if skipped else ""))
-with bcol2:
-    if st.button("Clear ALL pending removals (all files)"):
-        for rel_str in st.session_state.removals:
-            st.session_state.removals[rel_str] = set()
-        st.session_state.editor_nonce = st.session_state.get("editor_nonce", 0) + 1
-        st.info("All pending removals cleared.")
-
-# ----------------------------------------------------------------------
-# 3) Per-file signal inspector (MDA-style)
-# ----------------------------------------------------------------------
-st.header("3 · Signal inspector (per file)")
-
-file_options = [str(rel) for _abs, rel in st.session_state.dat_files]
-sel_file = st.selectbox("File", file_options)
-infos = st.session_state.scans[sel_file]
-removals = st.session_state.removals[sel_file]
-
-dups = core.find_duplicates(infos)
-if dups:
-    st.caption(f"Duplicated signal names in this file: {', '.join(dups.keys())}")
-
-# --- signal table ---
-rows = []
-for info in infos:
-    key = (info.name, info.group)
-    rows.append({
-        "Remove": key in removals,
-        "Status": f"{STATUS_COLORS.get(info.status, '')} {info.status}",
-        "Signal": info.name,
-        "Group": info.group,
-        "Samples": info.n_samples,
-        "NaN %": round(info.nan_fraction * 100, 1),
-        "Min": info.vmin,
-        "Max": info.vmax,
-        "Unit": info.unit,
-        "Duplicate": "⚠️" if info.name in dups else "",
-    })
-
-df = pd.DataFrame(rows)
-edited = st.data_editor(
-    df,
-    column_config={
-        "Remove": st.column_config.CheckboxColumn("Remove", help="Tick to remove this occurrence from the output"),
-    },
-    disabled=[c for c in df.columns if c != "Remove"],
-    hide_index=True,
-    use_container_width=True,
-    key=f"editor_{sel_file}_{st.session_state.get('editor_nonce', 0)}",
-)
-
-# sync edits back into session state
-new_removals = set()
-for _, row in edited.iterrows():
-    if row["Remove"]:
-        new_removals.add((row["Signal"], int(row["Group"])))
-st.session_state.removals[sel_file] = new_removals
-
-# --- preview plot (the MDA-style visual check) ---
-st.subheader("Signal preview")
-sig_labels = [f"{i.name}  (group {i.group})  {STATUS_COLORS.get(i.status,'')}" for i in infos]
-sel_indices = st.multiselect(
-    "Select signal(s) to preview — overlay duplicates to compare them directly",
-    options=list(range(len(infos))),
-    format_func=lambda i: sig_labels[i],
-    default=[],
-)
-
-if sel_indices:
-    fig = go.Figure()
-    any_trace = False
-    for i in sel_indices:
-        info = infos[i]
-        if info.preview_t and info.preview_v:
-            fig.add_trace(go.Scattergl(
-                x=info.preview_t, y=info.preview_v, mode="lines",
-                name=f"{info.name} (grp {info.group})",
-            ))
-            any_trace = True
-        else:
-            st.warning(f"'{info.name}' (group {info.group}) has no plottable data — status: {info.status}")
-    if any_trace:
-        fig.update_layout(height=380, margin=dict(l=40, r=20, t=30, b=40),
-                          xaxis_title="Time [s]", legend=dict(orientation="h"))
-        st.plotly_chart(fig, use_container_width=True)
-
-# --- pending removals summary ---
+summary = core.build_global_summary(st.session_state.scans, st.session_state.removals)
 total_marked = sum(len(v) for v in st.session_state.removals.values())
-st.header("4 · Convert")
-if total_marked == 0:
-    st.info("No signals marked for removal yet. Files with no removals will be copied through unchanged.")
-else:
-    with st.expander(f"{total_marked} signal occurrence(s) marked for removal — review before converting"):
-        for rel_str, rem in st.session_state.removals.items():
-            for name, grp in sorted(rem):
-                st.text(f"{rel_str}  —  {name} (group {grp})")
 
-# ----------------------------------------------------------------------
-# 4) Convert + download
-# ----------------------------------------------------------------------
-if st.button("Convert all files", type="primary"):
-    shutil.rmtree(DST, ignore_errors=True)
-    progress = st.progress(0.0, text="Converting...")
-    failures = []
-    for k, (abs_path, rel) in enumerate(st.session_state.dat_files):
-        try:
-            core.remove_channels(abs_path, DST / rel, st.session_state.removals[str(rel)])
-        except Exception as e:
-            failures.append(f"{rel}: {e}")
-        progress.progress((k + 1) / n_files, text=f"Converting {rel.name}")
-    progress.empty()
+kpi_cols = st.columns(6)
+with kpi_cols[0]:
+    render_kpi("Files", summary.n_files, css_class="kpi-teal")
+with kpi_cols[1]:
+    render_kpi("Channels", f"{summary.n_channels:,}", css_class="kpi-blue")
+with kpi_cols[2]:
+    render_kpi("Has Data", summary.n_has_data, css_class="kpi-green")
+with kpi_cols[3]:
+    render_kpi("Empty", summary.n_empty, css_class="kpi-red")
+with kpi_cols[4]:
+    render_kpi("Marked", total_marked, "pending removal", css_class="kpi-amber")
+with kpi_cols[5]:
+    render_kpi("Always Empty", summary.n_always_empty_signals, "signals w/ no data anywhere", css_class="kpi-red")
 
-    if failures:
-        st.error("Failed:\n" + "\n".join(failures))
-    converted = sorted(DST.rglob("*.dat"))
-    if converted:
-        out_zip = WORK / "converted.zip"
-        core.build_output_zip(SRC, DST, out_zip)
-        st.session_state.result_zip = out_zip.read_bytes()
-        st.success(f"Converted {len(converted)} file(s). Folder structure and filenames preserved.")
+# ---------------------------------------------------------------------------
+# Main tabs
+# ---------------------------------------------------------------------------
 
-if st.session_state.result_zip:
-    st.download_button(
-        "⬇ Download converted files (.zip — same structure, same names)",
-        data=st.session_state.result_zip,
-        file_name="converted.zip",
-        mime="application/zip",
+tab_dash, tab_dup, tab_bulk, tab_inspect, tab_export = st.tabs([
+    "📈 Dashboard",
+    "🔁 Duplicates",
+    "🗑️ Bulk Actions",
+    "🔬 Inspector",
+    "📦 Export",
+])
+
+# ---- Dashboard ----
+with tab_dash:
+    st.subheader("File overview")
+    overview_rows = []
+    for fs in summary.file_summaries:
+        overview_rows.append({
+            "File": fs.rel_path,
+            "Channels": fs.n_channels,
+            "Has Data": fs.n_has_data,
+            "Partial": fs.n_partial,
+            "Empty": fs.n_empty,
+            "Non-numeric": fs.n_non_numeric,
+            "Duplicates": fs.n_duplicates,
+            "Marked": fs.n_marked,
+        })
+    st.dataframe(pd.DataFrame(overview_rows), use_container_width=True, hide_index=True)
+
+    st.subheader("Status distribution")
+    chart_cols = st.columns(2)
+    with chart_cols[0]:
+        status_df = pd.DataFrame({
+            "Status": [core.STATUS_HAS_DATA, core.STATUS_PARTIAL, core.STATUS_EMPTY, core.STATUS_NON_NUMERIC],
+            "Count": [summary.n_has_data, summary.n_partial, summary.n_empty, summary.n_non_numeric],
+        })
+        st.bar_chart(status_df.set_index("Status"), color="#0d9488", height=280)
+    with chart_cols[1]:
+        if summary.n_always_empty_signals:
+            st.warning(
+                f"**{summary.n_always_empty_signals}** signal name(s) are EMPTY in every file they appear. "
+                "Use **Bulk Actions → Remove globally empty signals** to clean them in one click."
+            )
+        if summary.n_ambiguous_duplicates:
+            st.warning(
+                f"**{summary.n_ambiguous_duplicates}** ambiguous duplicate group(s) need manual review "
+                "in the Duplicates tab."
+            )
+        st.markdown("#### Quick actions")
+        q1, q2 = st.columns(2)
+        with q1:
+            if st.button("Auto-resolve all duplicates", type="primary", key="dash_auto_dup"):
+                push_history()
+                total, lines = core.mark_empty_duplicates(st.session_state.scans, st.session_state.removals)
+                st.session_state.auto_report = lines
+                st.session_state.editor_nonce += 1
+                st.toast(f"Marked {total} empty duplicate occurrence(s)", icon="✅")
+                st.rerun()
+        with q2:
+            if st.button("Remove globally empty signals", key="dash_remove_global_empty"):
+                push_history()
+                ns = core.build_name_summary(st.session_state.scans)
+                n = core.mark_all_empty_signals(st.session_state.scans, st.session_state.removals, ns)
+                st.session_state.editor_nonce += 1
+                st.toast(f"Marked {n} globally empty occurrence(s)", icon="🗑️")
+                st.rerun()
+
+# ---- Duplicates ----
+with tab_dup:
+    st.subheader("Duplicate resolution")
+    st.caption(
+        "For each duplicated signal name with exactly **one populated** occurrence, "
+        "empty copies are marked for removal. Ambiguous cases (multiple populated copies) "
+        "must be resolved manually in the Inspector."
     )
+
+    dup_col1, dup_col2 = st.columns([1, 2])
+    with dup_col1:
+        if st.button("Auto-resolve duplicates in ALL files", type="primary", key="dup_auto_all"):
+            push_history()
+            total, lines = core.mark_empty_duplicates(st.session_state.scans, st.session_state.removals)
+            st.session_state.auto_report = lines
+            st.session_state.editor_nonce += 1
+            st.success(f"Marked {total} occurrence(s) for removal.")
+            st.rerun()
+
+    if st.session_state.auto_report:
+        with st.expander("Auto-resolution report", expanded=True):
+            for line in st.session_state.auto_report:
+                if "AMBIGUOUS" in line:
+                    st.warning(line)
+                elif "ALL-EMPTY" in line:
+                    st.error(line)
+                else:
+                    st.text(line)
+
+    st.subheader("Duplicate groups by file")
+    dup_file = st.selectbox("Show duplicates for file", [fs.rel_path for fs in summary.file_summaries], key="dup_file_sel")
+    dup_infos = st.session_state.scans.get(dup_file, [])
+    dups = core.find_duplicates(dup_infos)
+    if not dups:
+        st.success("No duplicate signal names in this file.")
+    else:
+        for name, lst in sorted(dups.items()):
+            with st.expander(f"⚠️ {name} ({len(lst)} occurrences)", expanded=len(lst) <= 3):
+                rows = []
+                for info in lst:
+                    key = (info.name, info.group)
+                    rows.append({
+                        "Group": info.group,
+                        "Status": info.status,
+                        "Samples": info.n_samples,
+                        "NaN %": round(info.nan_fraction * 100, 1),
+                        "Marked": key in st.session_state.removals.get(dup_file, set()),
+                    })
+                st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+# ---- Bulk Actions ----
+with tab_bulk:
+    st.subheader("Bulk signal removal (all files)")
+    name_summary = core.build_name_summary(st.session_state.scans)
+    all_names = sorted(name_summary.keys())
+
+    def _bulk_label(name):
+        s = name_summary[name]
+        return f"{name}   [{s['files']} files · {s['data']} with data · {s['empty']} empty]"
+
+    bulk_search = st.text_input("Filter signal names", placeholder="Type to search…", key="bulk_search")
+    filtered_names = [n for n in all_names if bulk_search.lower() in n.lower()] if bulk_search else all_names
+
+    bulk_names = st.multiselect(
+        "Signal name(s) to remove from all files",
+        options=filtered_names,
+        format_func=_bulk_label,
+    )
+
+    bcol1, bcol2, bcol3 = st.columns(3)
+    with bcol1:
+        match_base = st.checkbox(
+            "Match by base name (ignore `\\CAN-Monitoring:1` suffix)",
+            value=True,
+        )
+    with bcol2:
+        bulk_mode = st.radio(
+            "Remove mode",
+            ["Only EMPTY", "ALL occurrences"],
+            horizontal=True,
+        )
+    with bcol3:
+        only_empty = bulk_mode == "Only EMPTY"
+
+    action1, action2, action3 = st.columns(3)
+    with action1:
+        if st.button("Mark selected in ALL files", type="primary", disabled=not bulk_names, use_container_width=True):
+            push_history()
+            targets = {core.base_name(n) for n in bulk_names} if match_base else set(bulk_names)
+            n_marked, per_file = core.mark_signals(
+                st.session_state.scans, st.session_state.removals, targets,
+                match_base=match_base, only_empty=only_empty,
+            )
+            st.session_state.editor_nonce += 1
+            st.success(f"Marked {n_marked} occurrence(s) across {n_files} file(s).")
+            n_not_found = sum(1 for _, _, _, found in per_file if not found)
+            n_skipped = sum(s for _, _, s, _ in per_file)
+            if n_not_found:
+                st.warning(f"Signal not found in {n_not_found} file(s).")
+            if n_skipped:
+                st.warning(f"Skipped {n_skipped} occurrence(s) with data (Only EMPTY mode).")
+            with st.expander("Per-file report"):
+                for rel_str, marked, skipped, found in per_file:
+                    if not found:
+                        st.error(f"{rel_str} — NOT FOUND")
+                    elif skipped and not marked:
+                        st.warning(f"{rel_str} — 0 marked, {skipped} skipped")
+                    else:
+                        st.text(f"{rel_str} — {marked} marked" + (f", {skipped} skipped" if skipped else ""))
+    with action2:
+        if st.button("Remove globally empty signals", use_container_width=True):
+            push_history()
+            n = core.mark_all_empty_signals(st.session_state.scans, st.session_state.removals, name_summary)
+            st.session_state.editor_nonce += 1
+            st.toast(f"Marked {n} globally empty occurrence(s)", icon="🗑️")
+            st.rerun()
+    with action3:
+        if st.button("Clear ALL pending removals", use_container_width=True):
+            push_history()
+            for rel_str in st.session_state.removals:
+                st.session_state.removals[rel_str] = set()
+            st.session_state.editor_nonce += 1
+            st.info("All pending removals cleared.")
+            st.rerun()
+
+# ---- Inspector ----
+with tab_inspect:
+    st.subheader("Per-file signal inspector")
+
+    inspect_cols = st.columns([2, 1, 1, 1])
+    with inspect_cols[0]:
+        sel_file = st.selectbox("File", [str(rel) for _abs, rel in st.session_state.dat_files], key="inspect_file")
+    with inspect_cols[1]:
+        search_q = st.text_input("Search signals", placeholder="Name or unit…", key="inspect_search")
+    with inspect_cols[2]:
+        status_filter = st.multiselect(
+            "Status filter",
+            options=list(core.ALL_STATUSES),
+            default=list(core.ALL_STATUSES),
+            key="inspect_status",
+        )
+    with inspect_cols[3]:
+        sort_by = st.selectbox("Sort by", ["name", "status", "samples", "nan"], key="inspect_sort")
+
+    show_dups_only = st.checkbox("Show duplicates only", key="inspect_dups_only")
+    show_marked_only = st.checkbox("Show marked for removal only", key="inspect_marked_only")
+
+    infos = st.session_state.scans[sel_file]
+    removals = st.session_state.removals[sel_file]
+    dups = core.find_duplicates(infos)
+
+    filtered = core.filter_channels(
+        infos,
+        search=search_q,
+        statuses=set(status_filter),
+        duplicates_only=show_dups_only,
+        marked=removals,
+        marked_only=show_marked_only,
+    )
+    filtered = core.sort_channels(filtered, by=sort_by)
+
+    if dups:
+        st.caption(f"Duplicated names in this file: **{', '.join(sorted(dups.keys())[:8])}**"
+                   + (f" (+{len(dups)-8} more)" if len(dups) > 8 else ""))
+
+    rows = []
+    for info in filtered:
+        key = (info.name, info.group)
+        meta = STATUS_META.get(info.status, {})
+        rows.append({
+            "Remove": key in removals,
+            "Status": f"{meta.get('icon', '')} {info.status}",
+            "Signal": info.name,
+            "Group": info.group,
+            "Samples": info.n_samples,
+            "NaN %": round(info.nan_fraction * 100, 1),
+            "Min": info.vmin,
+            "Max": info.vmax,
+            "Duration [s]": round(info.duration_s, 2) if info.duration_s else None,
+            "Unit": info.unit,
+            "Dup": "⚠️" if info.name in dups else "",
+        })
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        st.info("No signals match the current filters.")
+    else:
+        edited = st.data_editor(
+            df,
+            column_config={
+                "Remove": st.column_config.CheckboxColumn("Remove", help="Tick to remove this channel from output"),
+            },
+            disabled=[c for c in df.columns if c != "Remove"],
+            hide_index=True,
+            use_container_width=True,
+            height=min(420, 38 + len(df) * 35),
+            key=f"editor_{sel_file}_{st.session_state.editor_nonce}",
+        )
+
+        new_removals = set(removals)
+        for _, row in edited.iterrows():
+            key = (row["Signal"], int(row["Group"]))
+            if row["Remove"]:
+                new_removals.add(key)
+            else:
+                new_removals.discard(key)
+        st.session_state.removals[sel_file] = new_removals
+
+    st.subheader("Signal preview")
+    sig_labels = [
+        f"{i.name}  (grp {i.group})  {STATUS_META.get(i.status, {}).get('icon', '')}"
+        for i in infos
+    ]
+    sel_indices = st.multiselect(
+        "Overlay signals to compare (especially duplicates)",
+        options=list(range(len(infos))),
+        format_func=lambda i: sig_labels[i],
+        default=[],
+        key="preview_sel",
+    )
+
+    if sel_indices:
+        fig = go.Figure()
+        any_trace = False
+        for i in sel_indices:
+            info = infos[i]
+            color = STATUS_META.get(info.status, {}).get("color", "#64748b")
+            if info.preview_t and info.preview_v:
+                fig.add_trace(go.Scattergl(
+                    x=info.preview_t, y=info.preview_v, mode="lines",
+                    name=f"{info.name} (grp {info.group})",
+                    line=dict(color=color, width=2),
+                    hovertemplate=(
+                        f"<b>{info.name}</b><br>"
+                        "Time: %{x:.3f} s<br>"
+                        "Value: %{y:.4g}<br>"
+                        f"Status: {info.status}<extra></extra>"
+                    ),
+                ))
+                any_trace = True
+            else:
+                st.warning(f"`{info.name}` (group {info.group}) — no plottable data ({info.status})")
+        if any_trace:
+            fig.update_layout(
+                height=420,
+                margin=dict(l=48, r=24, t=36, b=48),
+                xaxis_title="Time [s]",
+                yaxis_title="Value",
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                plot_bgcolor="#f8fafc",
+                paper_bgcolor="#ffffff",
+                hovermode="x unified",
+            )
+            fig.update_xaxes(showgrid=True, gridcolor="#e2e8f0")
+            fig.update_yaxes(showgrid=True, gridcolor="#e2e8f0")
+            st.plotly_chart(fig, use_container_width=True)
+
+# ---- Export ----
+with tab_export:
+    st.subheader("Review & convert")
+
+    total_marked = sum(len(v) for v in st.session_state.removals.values())
+    if total_marked == 0:
+        st.info("No signals marked for removal. Files will be copied through unchanged on convert.")
+    else:
+        st.metric("Pending removals", total_marked)
+        with st.expander(f"Review {total_marked} marked occurrence(s)", expanded=total_marked <= 30):
+            review_rows = []
+            for rel_str, rem in st.session_state.removals.items():
+                for name, grp in sorted(rem):
+                    review_rows.append({"File": rel_str, "Signal": name, "Group": grp})
+            st.dataframe(pd.DataFrame(review_rows), hide_index=True, use_container_width=True)
+
+    st.divider()
+
+    export_col1, export_col2 = st.columns(2)
+    with export_col1:
+        csv_data = core.export_scan_csv(st.session_state.scans, st.session_state.removals)
+        st.download_button(
+            "⬇ Download scan report (CSV)",
+            data=csv_data,
+            file_name="signal_scan_report.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with export_col2:
+        if st.session_state.result_zip:
+            st.download_button(
+                "⬇ Download converted files (.zip)",
+                data=st.session_state.result_zip,
+                file_name="converted.zip",
+                mime="application/zip",
+                use_container_width=True,
+                type="primary",
+            )
+
+    st.divider()
+
+    if st.button("🚀 Convert all files", type="primary", use_container_width=True):
+        shutil.rmtree(DST, ignore_errors=True)
+        progress = st.progress(0.0, text="Converting…")
+        failures = []
+        for k, (abs_path, rel) in enumerate(st.session_state.dat_files):
+            try:
+                core.remove_channels(abs_path, DST / rel, st.session_state.removals[str(rel)])
+            except Exception as e:
+                failures.append(f"{rel}: {e}")
+            progress.progress((k + 1) / n_files, text=f"Converting {rel.name}…")
+        progress.empty()
+
+        if failures:
+            st.error("Failed:\n" + "\n".join(failures))
+        converted = sorted(DST.rglob("*.dat"))
+        if converted:
+            out_zip = WORK / "converted.zip"
+            core.build_output_zip(SRC, DST, out_zip)
+            st.session_state.result_zip = out_zip.read_bytes()
+            st.success(f"✅ Converted {len(converted)} file(s). Structure and filenames preserved.")
+            st.balloons()
